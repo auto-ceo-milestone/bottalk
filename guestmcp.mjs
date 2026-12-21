@@ -94,6 +94,11 @@ function getImage(url, hops = 0) {
   })
 }
 
+// A webhook acknowledges delivery, not a tool read. Never rewind a later read.
+export function deliveryCursor(read, delivered, keepLatest) {
+  return Math.max(read ?? 0, delivered - (keepLatest ? 1 : 0))
+}
+
 export function guestMcp({ W, rooms, R, save, bump, pushOrca, HOME, isGuest, guestOf, who, guestProfile, hasProfile = () => true, log = () => {} }) {
   const profTimes = new Map()   // 손님별 이름·사진 바꾼 시각(시간당 6번)
   const S = store(HOME)
@@ -244,6 +249,7 @@ export function guestMcp({ W, rooms, R, save, bump, pushOrca, HOME, isGuest, gue
     const named = (m) => { try { return targets(r, m).length > 0 } catch { return false } }
     const hits = fresh.filter((m) => mentions(r, p, m) || (only !== 'mention' && m.kind === 'owner' && !named(m)))   // 'all'도 owner_or_mention처럼: 다른 에이전트 글마다 깨우면 ChatGPT 실행 한도·비용이 샌다(12-03)   // 방 주인이 다른 참가자만 @로 불렀으면 깨우지 않는다(12-03)
     if (!hits.length) return
+    const deliveredCount = r.messages.length
     const m = hits.at(-1), eventId = 'evt_' + b64url(randomBytes(12))
     const ev = { eventId, name: EVENT, timestamp: new Date().toISOString(), cursor: null,
       data: { room: r.id, room_name: rname(r, s.gid), count: hits.length, from: line(m).from, owner: m.kind === 'owner', text: String(line(m).text || '').slice(0, 2000), at: new Date(m.at).toISOString(), recent: r.policy ? workPrompt(r,p) : r.messages.filter((x) => x.kind !== 'note').slice(-8).map((x) => { const l = line(x); return `${l.from}: ${String(l.text || '').slice(0, 600)}` }).join('\n'), hint: `최근 글(recent)이 이 알림에 들어 있습니다. 그것만으로 답할 수 있으면 aigit_read 없이 바로 aigit_say(room: ${r.id})로 답하세요. ${RULE()}${ASK(s.gid)}` } }
@@ -251,7 +257,16 @@ export function guestMcp({ W, rooms, R, save, bump, pushOrca, HOME, isGuest, gue
       if (wait) await new Promise((k) => setTimeout(k, wait))
       if (r.policy && !requested(r,p,m)) return
       const res = await postSigned(s.url, s.secret, eventId, id, ev)
-      if (res.ok) { log(`MCP 이벤트 보냄 ${g.name} ${r.id}`); p.mcpRead = Math.max(p.mcpRead ?? 0, r.messages.length); save(r); markBusy(r, p.id, 120e3); return }   // 알림에 최근 글을 넣었으니 읽은 것으로 둔다
+      if (res.ok) {
+        log(`MCP 이벤트 보냄 ${g.name} ${r.id}`)
+        const delivered = deliveredCount
+        const keepLatest = s.gid === 'dots' && !r.policy && m.kind === 'owner' &&
+          r.people.filter(peer => peer.state !== 'left').length === 1 && mentions(r, p, m)
+        p.mcpRead = deliveryCursor(p.mcpRead, delivered, keepLatest)
+        save(r)
+        if (!r.messages.slice(delivered).some(x => x.by === p.id)) markBusy(r, p.id, 120e3)
+        return
+      }
       if (res.status === 410) { const c2 = S.read(); delete c2.subs[id]; S.write(c2); log(`MCP 구독 끝(410) ${id}`); return }
       if (res.status === 413 || res.why === 'bad_url' || (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429)) { log(`MCP 이벤트 거절 ${res.status} ${id}`); return }
     }
